@@ -5,6 +5,14 @@ const jwt = require("jsonwebtoken");
 const EmailUser = require('../models/register.model');
 const serviceSid = process.env.TWILIO_VERIFY_SERVICE_SID;
 const bcrypt = require("bcryptjs");
+const {
+  createAccessToken,
+  createTokenPair,
+  setAuthCookies,
+  setAccessTokenCookie,
+  clearAuthCookies,
+  getRequestCookies,
+} = require('../utils/authTokens');
 // SEND OTP
 const sendOtp = async (req, res) => {
 
@@ -113,16 +121,14 @@ const verifyOtp = async (req, res) => {
         setDefaultsOnInsert: true
       }
     );
+    const tokens = createTokenPair(user._id, 'mobile');
+    setAuthCookies(res, tokens);
 
-    return res.status(200).json({
+    res.json({
       success: true,
-      message: 'OTP verified successfully',
-      user: {
-        id: user._id,
-        mobileNumber: user.mobileNumber,
-        role: user.role,
-        isVerified: user.isVerified
-      }
+      message: "Login successful",
+      data: user,
+      token: tokens.accessToken
     });
 
   } catch (error) {
@@ -155,32 +161,17 @@ const login = async (req, res) => {
       });
     }
 
-    const token = jwt.sign(
-      { userId: user._id.toString() },
-      process.env.JWT_SECRET,
-      { expiresIn: "15m" }
-    );
+    const tokens = createTokenPair(user._id, 'email');
+    setAuthCookies(res, tokens);
 
-    const refreshToken = jwt.sign(
-      { userId: user._id.toString() },
-      process.env.JWT_REFRESH_SECRET,
-      { expiresIn: "7d" }
-    );
-
-
-
-    // res.cookie("refreshToken", refreshToken, {
-    //   httpOnly: true,
-    //   secure: false,
-    //   sameSite: "strict",
-    //   maxAge: 7 * 24 * 60 * 60 * 1000,
-    // });
+    const userData = user.toObject();
+    delete userData.password;
 
     res.json({
+      success: true,
       message: "Login successful",
-      data: user,
-      token: token,
-      refreshToken: refreshToken
+      data: userData,
+      token: tokens.accessToken
     });
 
   } catch (error) {
@@ -190,14 +181,63 @@ const login = async (req, res) => {
   }
 };
 
+const refreshtoken = async (req, res) => {
+  try {
+    const cookies = getRequestCookies(req);
+    const refreshToken = cookies.refreshToken || req.body?.refreshToken;
+    if (!refreshToken) {
+      return res.status(401).json({ message: 'Refresh token is required' });
+    }
+
+    const decoded = jwt.verify(
+      refreshToken,
+      process.env.JWT_REFRESH_SECRET
+    );
+    if ((decoded.tokenType && decoded.tokenType !== 'refresh') || !decoded.userId) {
+      return res.status(401).json({
+        message: 'Invalid refresh token'
+      });
+    }
+
+    const accessToken = createAccessToken(decoded.userId, decoded.userType);
+    setAccessTokenCookie(res, accessToken);
+
+    return res.json({
+      success: true,
+      message: 'Token refreshed',
+      token: accessToken
+    });
+
+  } catch (error) {
+    return res.status(401).json({
+      message: 'Refresh token expired or invalid'
+    });
+  }
+};
+
+const logout = (req, res) => {
+  clearAuthCookies(res);
+  return res.status(200).json({
+    success: true,
+    message: 'Logged out successfully'
+  });
+};
+
 
 const getCurrentUser = async (req, res) => {
   try {
-    const userId = req.user.userId;
+    const { userId, userType } = req.user;
+    let user;
 
-    console.log("User ID:", userId);
-
-    const user = await EmailUser.findById(userId);
+    if (userType === 'mobile') {
+      user = await User.findById(userId);
+    } else if (userType === 'email') {
+      user = await EmailUser.findById(userId).select('-password');
+    } else {
+      // Support tokens issued before userType was added.
+      user = await EmailUser.findById(userId).select('-password');
+      if (!user) user = await User.findById(userId);
+    }
 
     if (!user) {
       return res.status(404).json({
@@ -217,9 +257,139 @@ const getCurrentUser = async (req, res) => {
   }
 };
 
+
+const sendEmailOtp = async (req, res) => {
+  try {
+    let { email } = req.body;
+
+    // Validate email
+    if (!email || typeof email !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'Email address is required'
+      });
+    }
+
+    email = email.trim().toLowerCase();
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+    if (!emailRegex.test(email)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid email address'
+      });
+    }
+
+    // Check Twilio configuration
+    if (!serviceSid || !client) {
+      return res.status(500).json({
+        success: false,
+        message: 'Twilio configuration missing'
+      });
+    }
+
+    // Send Email OTP
+    const verification = await client.verify.v2
+      .services(serviceSid)
+      .verifications
+      .create({
+        to: email,
+        channel: 'email'
+      });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Email OTP sent successfully',
+      status: verification.status,
+      email: email
+    });
+
+  } catch (error) {
+    console.error('Twilio Email OTP Error:', {
+      message: error.message,
+      code: error.code,
+      status: error.status,
+      moreInfo: error.moreInfo
+    });
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to send email OTP',
+      errorCode: error.code || null
+    });
+  }
+};
+
+
+const verifyEmailOtp = async (req, res) => {
+  try {
+    let { email, otp } = req.body;
+
+    if (!email || !otp) {
+      return res.status(400).json({
+        success: false,
+        message: 'Email and OTP are required'
+      });
+    }
+
+    // Normalize email
+    email = email.trim().toLowerCase();
+
+    // Validate email
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid email address'
+      });
+    }
+
+    // Validate OTP
+    if (!/^\d{6}$/.test(otp)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid OTP. Please enter a 6-digit OTP'
+      });
+    }
+
+    // Verify OTP using Twilio
+    const verification = await client.verify.v2
+      .services(serviceSid)
+      .verificationChecks
+      .create({
+        to: email,
+        code: otp
+      });
+
+    if (verification.status !== 'approved') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid or expired OTP'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Email verified successfully',
+      status: verification.status
+    });
+
+  } catch (error) {
+    console.error('Verify Email OTP Error:', error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
 module.exports = {
   sendOtp,
   verifyOtp,
   login,
-  getCurrentUser
+  getCurrentUser,
+  refreshtoken,
+  logout,
+  sendEmailOtp,
+  verifyEmailOtp
 };

@@ -6,7 +6,26 @@ const authRoutes = require('./routes/auth.route');
 
 const app = express();
 
-app.use(cors());
+const defaultClientOrigins = [
+    'http://localhost:8100',
+    'http://127.0.0.1:8100',
+    'http://localhost:4200',
+    'http://127.0.0.1:4200',
+    'capacitor://localhost',
+    'http://localhost',
+];
+const configuredClientOrigins = (process.env.CLIENT_ORIGINS || process.env.CLIENT_ORIGIN || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+const allowedClientOrigins = new Set([...defaultClientOrigins, ...configuredClientOrigins]);
+
+app.use(cors({
+    origin: (origin, callback) => {
+        callback(null, !origin || allowedClientOrigins.has(origin));
+    },
+    credentials: true,
+}));
 app.use(express.json());
 
 app.get('/', (req, res) => {

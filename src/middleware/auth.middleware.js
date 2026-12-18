@@ -1,67 +1,71 @@
 const jwt = require("jsonwebtoken");
+const {
+    createAccessToken,
+    getRequestCookies,
+    setAccessTokenCookie,
+} = require("../utils/authTokens");
 
 const authMiddleware = (req, res, next) => {
     try {
-        // Access token
-        let token = req.cookies.token;
-        console.log("Access token found:", token);
-        if (!token) {
-            const refreshToken = req.cookies.refreshToken;
+        const cookies = getRequestCookies(req);
+        const authHeader = req.headers.authorization || "";
+        const bearerToken = authHeader.startsWith("Bearer ")
+            ? authHeader.slice(7).trim()
+            : null;
+        const accessToken = bearerToken || cookies.token;
 
-            if (!refreshToken) {
-                return res.status(401).json({
-                    message: "Authentication required",
-                });
-            }
-
+        if (accessToken) {
             try {
-                console.log("Refresh token found:", refreshToken);
-                // Refresh token verify
-                const decoded = jwt.verify(
-                    refreshToken,
-                    process.env.JWT_REFRESH_SECRET
-                );
+                const decoded = jwt.verify(accessToken, process.env.JWT_SECRET);
+                if (decoded.tokenType && decoded.tokenType !== "access") {
+                    throw new Error("Invalid access token type");
+                }
 
-                // New access token create
-                token = jwt.sign(
-                    {
-                        userId: decoded.userId,
-                    },
-                    process.env.JWT_SECRET,
-                    {
-                        expiresIn: "15m",
-                    }
-                );
-
-                // New access token cookie mein save
-                res.cookie("token", token, {
-                    httpOnly: true,
-                    secure: false,
-                    sameSite: "strict",
-                    maxAge: 15 * 60 * 1000,
-                });
-
-                // User information
                 req.user = decoded;
-
                 return next();
-
             } catch (error) {
-                return res.status(401).json({
-                    message: "Refresh token expired. Please login again",
-                });
+                // An expired access token can still be renewed using the refresh cookie.
+                if (bearerToken && !cookies.refreshToken) {
+                    return res.status(401).json({
+                        message: "Invalid or expired token",
+                    });
+                }
             }
         }
 
-        // Access token verify
-        const decoded = jwt.verify(
-            token,
-            process.env.JWT_SECRET
-        );
+        const refreshToken = cookies.refreshToken;
+        if (!refreshToken) {
+            return res.status(401).json({
+                message: accessToken
+                    ? "Invalid or expired token"
+                    : "Authentication required",
+            });
+        }
 
-        req.user = decoded;
+        try {
+            const decoded = jwt.verify(
+                refreshToken,
+                process.env.JWT_REFRESH_SECRET
+            );
+            if (decoded.tokenType && decoded.tokenType !== "refresh") {
+                throw new Error("Invalid refresh token type");
+            }
+            if (!decoded.userId) {
+                throw new Error("Refresh token has no user ID");
+            }
 
-        next();
+            const newAccessToken = createAccessToken(decoded.userId, decoded.userType);
+            setAccessTokenCookie(res, newAccessToken);
+            req.user = {
+                userId: decoded.userId,
+                userType: decoded.userType,
+            };
+            return next();
+        } catch (error) {
+            return res.status(401).json({
+                message: "Refresh token expired or invalid. Please log in again",
+            });
+        }
 
     } catch (error) {
         return res.status(401).json({
@@ -70,4 +74,4 @@ const authMiddleware = (req, res, next) => {
     }
 };
 
-module.exports = authMiddleware;  
+module.exports = authMiddleware;
